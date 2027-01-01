@@ -29,6 +29,9 @@
         <button id="btnAutoPlayStatus" class="icon-btn hidden" type="button" aria-label="자동 듣기 중지" title="자동 듣기 중지">
           <span class="pulse-dot"></span> 재생중
         </button>
+        <button id="btnOpenRadioHeader" class="icon-btn" type="button" aria-label="운전 라디오 모드" title="운전·라디오 자동학습">
+          🎧
+        </button>
         <button id="btnThemeToggle" class="icon-btn" type="button" aria-label="테마 전환" title="다크/라이트 모드">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>
@@ -78,6 +81,7 @@
               <button id="btnQuickResume" class="btn btn-primary" type="button">이어서 공부하기</button>
               <button id="btnQuickWeak" class="btn btn-soft" type="button">취약 단어 (<span id="weakCountBadge">0</span>)</button>
             </div>
+            <button id="btnOpenRadioHome" class="btn btn-radio-banner btn-full" type="button">🎧 운전 · 라디오 자동듣기 (30분~1시간 연속)</button>
           </div>
 
           <!-- Course List -->
@@ -160,6 +164,7 @@
         <!-- Bottom Action Strip inside List -->
         <div class="list-floating-actions">
           <button id="btnListAutoSpeak" class="fab-pill" type="button">🔊 연속 듣기</button>
+          <button id="btnListRadioMode" class="fab-pill" type="button">🎧 라디오</button>
           <button id="btnListToFlashcard" class="fab-pill fab-accent" type="button">🃏 카드 학습</button>
           <button id="btnListToQuiz" class="fab-pill fab-primary" type="button">✏️ Day 퀴즈</button>
         </div>
@@ -399,6 +404,95 @@
         <p class="pwa-tip">
           💡 <strong>갤럭시 S25+ 앱 설치 팁:</strong> 브라우저 메뉴(⋮ 또는 ≡) → <strong>현재 페이지 추가 / 홈 화면에 추가</strong>를 누르면 일반 앱처럼 아이콘으로 실행할 수 있습니다.
         </p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Driving / Radio Study Modal -->
+  <div id="radioModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="운전 라디오 자동학습">
+    <div class="modal-sheet radio-sheet">
+      <div class="modal-header">
+        <div>
+          <h3>🎧 운전 · 라디오 연속 학습</h3>
+          <p class="modal-sub">터치 없이 설정한 시간 동안 단어·뜻을 읽어줍니다</p>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button id="btnRadioSpeedQuick" class="icon-btn" type="button">1.0x</button>
+          <button id="btnRadioToggleSetup" class="icon-btn" type="button">설정 접기</button>
+          <button class="icon-btn modal-close" data-close="radioModal" type="button">✕</button>
+        </div>
+      </div>
+
+      <div id="radioSetupPanel" class="radio-setup-box">
+        <div class="radio-duration-row" id="radioDurationGroup">
+          <button class="dur-chip" data-mins="15" type="button">15분</button>
+          <button class="dur-chip active" data-mins="30" type="button">30분</button>
+          <button class="dur-chip" data-mins="45" type="button">45분</button>
+          <button class="dur-chip" data-mins="60" type="button">60분</button>
+          <button class="dur-chip" data-mins="0" type="button">무제한</button>
+        </div>
+        <div class="form-grid" style="margin-bottom:0;">
+          <label class="form-field">
+            <span>코스 범위</span>
+            <select id="radioCourseSelect"></select>
+          </label>
+          <label class="form-field">
+            <span>세부 범위</span>
+            <select id="radioDaySelect">
+              <option value="all_days">전체 Day (1~30)</option>
+              <option value="current_day">현재 Day만</option>
+              <option value="unmastered">미암기 단어만</option>
+              <option value="weak">체크·오답 단어만</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>읽기 방식</span>
+            <select id="radioStyleSelect">
+              <option value="en_wait_ko">영단어 → 생각(틈) → 한글 뜻</option>
+              <option value="en2_ko">영단어 2번 → 한글 뜻</option>
+              <option value="en_only">영단어만 연속 듣기</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>간격 · 순서</span>
+            <div style="display:flex; gap:6px;">
+              <select id="radioGapSelect" style="flex:1;">
+                <option value="1500">1.5초</option>
+                <option value="2500" selected>2.5초</option>
+                <option value="4000">4.0초</option>
+              </select>
+              <select id="radioOrderSelect" style="flex:1;">
+                <option value="shuffle">랜덤</option>
+                <option value="seq">순서대로</option>
+              </select>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div class="radio-status-bar">
+        <span id="radioBadgeStatus" class="badge badge-part">대기 중</span>
+        <span id="radioTimerText" class="radio-timer">남은 시간 30:00</span>
+        <span id="radioProgressText" class="radio-progress-num">0 / 0</span>
+      </div>
+      <div id="radioWakeStatus" class="radio-wake-note">💡 재생 시 화면 꺼짐 방지(가능 기기) 및 자동 진행</div>
+
+      <div class="radio-stage-card">
+        <div id="radioWordMeta" class="radio-meta-line">범위를 고르고 아래 ▶ 시작을 누르세요</div>
+        <div id="radioWordEn" class="radio-word-en">Ready</div>
+        <div id="radioWordPron" class="radio-word-pron hidden"></div>
+        <div id="radioWordKo" class="radio-word-ko">영단어와 한글 뜻이 큰 글씨로 표시됩니다</div>
+        <div id="radioWordNote" class="radio-word-note hidden"></div>
+      </div>
+
+      <div class="radio-controls-main">
+        <button id="btnRadioPrev" class="radio-ctrl-btn" type="button">⏮ 이전</button>
+        <button id="btnRadioPlayPause" class="radio-ctrl-btn radio-ctrl-primary" type="button">▶ 시작</button>
+        <button id="btnRadioNext" class="radio-ctrl-btn" type="button">다음 ⏭</button>
+      </div>
+      <div class="radio-controls-sub">
+        <button id="btnRadioWeak" class="btn btn-soft" type="button">☆ 취약 체크</button>
+        <button id="btnRadioMaster" class="btn btn-soft" type="button">✓ 외움 처리</button>
       </div>
     </div>
   </div>

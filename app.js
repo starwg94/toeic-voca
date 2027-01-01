@@ -24,6 +24,14 @@
       autoSpeak: false,
       fontSize: "normal",
     },
+    radio: {
+      minutes: 30,
+      course: "ALL",
+      scope: "all_days",
+      style: "en_wait_ko",
+      gapMs: 2500,
+      order: "shuffle",
+    },
     progress: {
       // wordId: { mastered: bool, weak: bool, checks: number, lastCheck: 'YYYY-MM-DD', note: string }
     },
@@ -37,6 +45,21 @@
   let autoPlayActive = false;
   let autoPlayQueue = [];
   let autoPlayIndex = 0;
+
+  let radioRuntime = {
+    active: false,
+    paused: false,
+    queue: [],
+    idx: 0,
+    remainingSec: 1800,
+    spokenCount: 0,
+    stepTimer: null,
+    clockTimer: null,
+    watchdogTimer: null,
+    wakeLock: null,
+    setupCollapsed: false,
+    runToken: 0,
+  };
 
   let fcDeck = [];
   let fcIndex = 0;
@@ -88,6 +111,7 @@
         ...structuredClone(DEFAULT_STATE),
         ...parsed,
         settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) },
+        radio: { ...DEFAULT_STATE.radio, ...(parsed.radio || {}) },
         progress: parsed.progress || {},
         stats: { dailyCounts: (parsed.stats && parsed.stats.dailyCounts) || {} },
       };
@@ -1021,7 +1045,380 @@
   }
 
   function closeModal(id) {
+    if (id === "radioModal") {
+      stopRadioMode(false);
+    }
     document.getElementById(id).classList.add("hidden");
+  }
+
+  // ---------- Driving / Radio Mode ----------
+  function pickSpeechVoice(lang) {
+    if (!("speechSynthesis" in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const target = lang.toLowerCase();
+    return (
+      voices.find((v) => (v.lang || "").toLowerCase().replace("_", "-") === target) ||
+      voices.find((v) => (v.lang || "").toLowerCase().startsWith(target.slice(0, 2))) ||
+      null
+    );
+  }
+
+  function cleanKoreanForSpeech(meaning) {
+    return String(meaning || "")
+      .replace(/\[[^\]]*\]/g, " ")
+      .replace(/\([^)]*\)/g, " ")
+      .replace(/[~·]/g, " ")
+      .replace(/[;/]/g, ", ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function formatDurationMMSS(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  }
+
+  async function requestRadioWakeLock() {
+    const wakeEl = document.getElementById("radioWakeStatus");
+    if (!("wakeLock" in navigator)) {
+      if (wakeEl) wakeEl.textContent = "💡 자동 연속 재생 중 · 기기 화면 자동 꺼짐 설정을 확인하세요";
+      return;
+    }
+    try {
+      if (!radioRuntime.wakeLock) {
+        radioRuntime.wakeLock = await navigator.wakeLock.request("screen");
+        radioRuntime.wakeLock.addEventListener("release", () => {
+          radioRuntime.wakeLock = null;
+        });
+      }
+      if (wakeEl) wakeEl.textContent = "🔆 화면 꺼짐 방지 작동 중 · 운전 중 스크립트 확인 가능";
+    } catch {
+      if (wakeEl) wakeEl.textContent = "💡 연속 재생 중 (브라우저 절전 정책에 따라 화면이 꺼질 수 있음)";
+    }
+  }
+
+  function releaseRadioWakeLock() {
+    if (radioRuntime.wakeLock) {
+      radioRuntime.wakeLock.release().catch(() => {});
+      radioRuntime.wakeLock = null;
+    }
+  }
+
+  function getRadioPool() {
+    const r = state.radio;
+    let pool = WORDS.filter((w) => {
+      if (r.course !== "ALL" && w.course !== r.course) return false;
+      if (r.scope === "current_day" && w.day !== state.day) return false;
+      const p = getWordProg(w.id);
+      if (r.scope === "unmastered" && p.mastered) return false;
+      if (r.scope === "weak" && !p.weak) return false;
+      return true;
+    });
+    if (r.order === "shuffle") pool = shuffle(pool);
+    return pool;
+  }
+
+  function syncRadioControls() {
+    const cSel = document.getElementById("radioCourseSelect");
+    cSel.innerHTML = [
+      `<option value="ALL">전체 코스 (${WORDS.length.toLocaleString()})</option>`,
+      ...COURSES.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`),
+    ].join("");
+    cSel.value = state.radio.course;
+
+    document.getElementById("radioDaySelect").value = state.radio.scope;
+    document.getElementById("radioStyleSelect").value = state.radio.style;
+    document.getElementById("radioGapSelect").value = String(state.radio.gapMs);
+    document.getElementById("radioOrderSelect").value = state.radio.order;
+    document.getElementById("btnRadioSpeedQuick").textContent = `${state.settings.rate}x`;
+
+    document.querySelectorAll("#radioDurationGroup .dur-chip").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.mins) === Number(state.radio.minutes));
+    });
+
+    const setupPanel = document.getElementById("radioSetupPanel");
+    setupPanel.classList.toggle("hidden", radioRuntime.setupCollapsed);
+    document.getElementById("btnRadioToggleSetup").textContent = radioRuntime.setupCollapsed ? "설정 펴기" : "설정 접기";
+  }
+
+  function updateRadioStatusDisplay() {
+    const badge = document.getElementById("radioBadgeStatus");
+    const timerEl = document.getElementById("radioTimerText");
+    const progEl = document.getElementById("radioProgressText");
+    const playBtn = document.getElementById("btnRadioPlayPause");
+
+    if (radioRuntime.active) {
+      badge.textContent = "🔊 재생 중";
+      playBtn.textContent = "⏸ 일시정지";
+    } else if (radioRuntime.paused) {
+      badge.textContent = "⏸ 일시정지";
+      playBtn.textContent = "▶ 이어서";
+    } else {
+      badge.textContent = "대기 중";
+      playBtn.textContent = "▶ 시작";
+    }
+
+    if (Number(state.radio.minutes) > 0) {
+      const shownSec = radioRuntime.active || radioRuntime.paused ? radioRuntime.remainingSec : Number(state.radio.minutes) * 60;
+      timerEl.textContent = `⏱ ${formatDurationMMSS(shownSec)}`;
+    } else {
+      timerEl.textContent = `⏱ 무제한 · ${radioRuntime.spokenCount}단어`;
+    }
+
+    const total = radioRuntime.queue.length;
+    progEl.textContent = total ? `${Math.min(radioRuntime.idx + 1, total)} / ${total}` : "0 / 0";
+  }
+
+  function renderRadioWordCard(highlightRole = null) {
+    const metaEl = document.getElementById("radioWordMeta");
+    const enEl = document.getElementById("radioWordEn");
+    const pronEl = document.getElementById("radioWordPron");
+    const koEl = document.getElementById("radioWordKo");
+    const noteEl = document.getElementById("radioWordNote");
+    const weakBtn = document.getElementById("btnRadioWeak");
+    const masterBtn = document.getElementById("btnRadioMaster");
+
+    enEl.classList.toggle("is-speaking-active", highlightRole === "en");
+    koEl.classList.toggle("is-speaking-active", highlightRole === "ko");
+
+    const w = radioRuntime.queue[radioRuntime.idx];
+    if (!w) {
+      metaEl.textContent = "선택한 조건의 단어가 없습니다";
+      enEl.textContent = "Ready";
+      pronEl.classList.add("hidden");
+      koEl.textContent = "상단 범위나 코스를 변경해 주세요";
+      noteEl.classList.add("hidden");
+      weakBtn.textContent = "☆ 취약 체크";
+      masterBtn.textContent = "✓ 외움 처리";
+      return;
+    }
+
+    const cObj = COURSES.find((c) => c.id === w.course);
+    const p = getWordProg(w.id);
+    metaEl.textContent = `${cObj ? cObj.name : ""} · Day ${w.day}${w.part && w.part !== "Core" ? ` · ${w.part}` : ""}`;
+    enEl.textContent = w.word;
+    if (w.pronHint) {
+      pronEl.textContent = `발음: ${w.pronHint}`;
+      pronEl.classList.remove("hidden");
+    } else {
+      pronEl.classList.add("hidden");
+    }
+    koEl.textContent = w.meaning;
+
+    const noteParts = [];
+    if (w.confusable) noteParts.push(`⚠️ 혼동: ${w.confusable}`);
+    if (p.note) noteParts.push(`📝 메모: ${p.note}`);
+    if (noteParts.length) {
+      noteEl.textContent = noteParts.join(" / ");
+      noteEl.classList.remove("hidden");
+    } else {
+      noteEl.classList.add("hidden");
+    }
+
+    weakBtn.textContent = p.weak ? "★ 취약 해제" : "☆ 취약 체크";
+    masterBtn.textContent = p.mastered ? "✓ 외움 완료" : "✓ 외움 처리";
+  }
+
+  function clearRadioTimers() {
+    clearTimeout(radioRuntime.stepTimer);
+    clearTimeout(radioRuntime.watchdogTimer);
+    clearInterval(radioRuntime.clockTimer);
+    radioRuntime.stepTimer = null;
+    radioRuntime.watchdogTimer = null;
+    radioRuntime.clockTimer = null;
+  }
+
+  function stopRadioMode(showMsg = false) {
+    radioRuntime.runToken++;
+    radioRuntime.active = false;
+    radioRuntime.paused = false;
+    clearRadioTimers();
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    releaseRadioWakeLock();
+    renderRadioWordCard(null);
+    updateRadioStatusDisplay();
+    if (showMsg) showToast(typeof showMsg === "string" ? showMsg : "라디오 학습을 종료했습니다.");
+  }
+
+  function pauseRadioMode() {
+    radioRuntime.runToken++;
+    radioRuntime.active = false;
+    radioRuntime.paused = true;
+    clearRadioTimers();
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    releaseRadioWakeLock();
+    renderRadioWordCard(null);
+    updateRadioStatusDisplay();
+  }
+
+  function speakRadioUtterance(text, lang, rate, token, onDone) {
+    if (!radioRuntime.active || token !== radioRuntime.runToken) return;
+    if (!("speechSynthesis" in window) || !text) {
+      onDone();
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = lang;
+    utter.rate = rate;
+    const v = pickSpeechVoice(lang);
+    if (v) utter.voice = v;
+
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(radioRuntime.watchdogTimer);
+      if (radioRuntime.active && token === radioRuntime.runToken) {
+        onDone();
+      }
+    };
+
+    utter.onend = finish;
+    utter.onerror = finish;
+    const maxWait = Math.max(10000, text.length * 220);
+    radioRuntime.watchdogTimer = setTimeout(finish, maxWait);
+    window.speechSynthesis.speak(utter);
+  }
+
+  function runRadioStep(token) {
+    if (!radioRuntime.active || token !== radioRuntime.runToken) return;
+    if (!radioRuntime.queue.length) {
+      stopRadioMode("재생할 단어가 없습니다.");
+      return;
+    }
+
+    if (radioRuntime.idx >= radioRuntime.queue.length) {
+      if (state.radio.order === "shuffle") radioRuntime.queue = shuffle(radioRuntime.queue);
+      radioRuntime.idx = 0;
+      showToast("1회독 완료! 처음부터 이어서 재생합니다.");
+    }
+
+    const w = radioRuntime.queue[radioRuntime.idx];
+    const cleanEn = w.word.replace(/\(=.*?\)/g, "").replace(/\s+/g, " ").trim();
+    const cleanKo = cleanKoreanForSpeech(w.meaning);
+    const enLang = state.settings.accent || "en-US";
+    const enRate = Number(state.settings.rate) || 1;
+    const koRate = Math.min(1.15, Math.max(0.9, enRate));
+    const style = state.radio.style;
+    const gapMs = Number(state.radio.gapMs) || 2500;
+
+    updateRadioStatusDisplay();
+
+    const finishWord = () => {
+      if (!radioRuntime.active || token !== radioRuntime.runToken) return;
+      radioRuntime.spokenCount++;
+      renderRadioWordCard(null);
+      radioRuntime.stepTimer = setTimeout(() => {
+        if (!radioRuntime.active || token !== radioRuntime.runToken) return;
+        radioRuntime.idx++;
+        runRadioStep(token);
+      }, gapMs);
+    };
+
+    const speakKoStep = () => {
+      if (!radioRuntime.active || token !== radioRuntime.runToken) return;
+      if (style === "en_only" || !cleanKo) {
+        finishWord();
+        return;
+      }
+      renderRadioWordCard("ko");
+      speakRadioUtterance(cleanKo, "ko-KR", koRate, token, finishWord);
+    };
+
+    renderRadioWordCard("en");
+    speakRadioUtterance(cleanEn, enLang, enRate, token, () => {
+      if (!radioRuntime.active || token !== radioRuntime.runToken) return;
+      if (style === "en2_ko") {
+        radioRuntime.stepTimer = setTimeout(() => {
+          speakRadioUtterance(cleanEn, enLang, enRate, token, () => {
+            radioRuntime.stepTimer = setTimeout(speakKoStep, 600);
+          });
+        }, 450);
+      } else if (style === "en_wait_ko") {
+        radioRuntime.stepTimer = setTimeout(speakKoStep, 1500);
+      } else {
+        finishWord();
+      }
+    });
+  }
+
+  function startOrResumeRadioMode() {
+    if (radioRuntime.active) {
+      pauseRadioMode();
+      return;
+    }
+
+    if (!radioRuntime.paused || !radioRuntime.queue.length) {
+      radioRuntime.queue = getRadioPool();
+      if (!radioRuntime.queue.length) {
+        showToast("선택한 조건에 맞는 단어가 없습니다.");
+        renderRadioWordCard(null);
+        return;
+      }
+      radioRuntime.idx = 0;
+      radioRuntime.spokenCount = 0;
+      radioRuntime.remainingSec = (Number(state.radio.minutes) || 0) * 60;
+    }
+
+    radioRuntime.active = true;
+    radioRuntime.paused = false;
+    radioRuntime.runToken++;
+    const token = radioRuntime.runToken;
+
+    clearRadioTimers();
+    requestRadioWakeLock();
+
+    if (Number(state.radio.minutes) > 0) {
+      radioRuntime.clockTimer = setInterval(() => {
+        if (!radioRuntime.active) return;
+        radioRuntime.remainingSec--;
+        updateRadioStatusDisplay();
+        if (radioRuntime.remainingSec <= 0) {
+          stopRadioMode("설정한 라디오 학습 시간이 종료되었습니다! 👏");
+        }
+      }, 1000);
+    }
+
+    updateRadioStatusDisplay();
+    runRadioStep(token);
+  }
+
+  function stepRadioWord(delta) {
+    if (!radioRuntime.queue.length) {
+      radioRuntime.queue = getRadioPool();
+    }
+    if (!radioRuntime.queue.length) return;
+    radioRuntime.idx = (radioRuntime.idx + delta + radioRuntime.queue.length) % radioRuntime.queue.length;
+    if (radioRuntime.active) {
+      radioRuntime.runToken++;
+      clearTimeout(radioRuntime.stepTimer);
+      clearTimeout(radioRuntime.watchdogTimer);
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      runRadioStep(radioRuntime.runToken);
+    } else {
+      renderRadioWordCard(null);
+      updateRadioStatusDisplay();
+    }
+  }
+
+  function openRadioModal(defaultScope = null) {
+    stopAutoPlay();
+    if (defaultScope) {
+      state.radio.scope = defaultScope;
+      saveState();
+    }
+    radioRuntime.queue = getRadioPool();
+    radioRuntime.idx = 0;
+    radioRuntime.active = false;
+    radioRuntime.paused = false;
+    radioRuntime.setupCollapsed = false;
+    syncRadioControls();
+    renderRadioWordCard(null);
+    updateRadioStatusDisplay();
+    openModal("radioModal");
   }
 
   function exportBackup() {
@@ -1083,6 +1480,93 @@
     });
     document.getElementById("btnOpenSettings").addEventListener("click", () => openModal("settingsModal"));
     document.getElementById("btnAutoPlayStatus").addEventListener("click", stopAutoPlay);
+    document.getElementById("btnOpenRadioHeader").addEventListener("click", () => openRadioModal());
+    document.getElementById("btnOpenRadioHome").addEventListener("click", () => openRadioModal());
+    document.getElementById("btnListRadioMode").addEventListener("click", () => {
+      state.radio.course = state.course;
+      openRadioModal("current_day");
+    });
+
+    // Radio / Driving mode controls
+    document.querySelectorAll("#radioDurationGroup .dur-chip").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.radio.minutes = Number(b.dataset.mins);
+        saveState();
+        if (!radioRuntime.active && !radioRuntime.paused) {
+          radioRuntime.remainingSec = state.radio.minutes * 60;
+        }
+        syncRadioControls();
+        updateRadioStatusDisplay();
+      });
+    });
+
+    const onRadioFilterChange = () => {
+      state.radio.course = document.getElementById("radioCourseSelect").value;
+      state.radio.scope = document.getElementById("radioDaySelect").value;
+      state.radio.style = document.getElementById("radioStyleSelect").value;
+      state.radio.gapMs = Number(document.getElementById("radioGapSelect").value);
+      state.radio.order = document.getElementById("radioOrderSelect").value;
+      saveState();
+      const wasActive = radioRuntime.active;
+      stopRadioMode(false);
+      radioRuntime.queue = getRadioPool();
+      radioRuntime.idx = 0;
+      renderRadioWordCard(null);
+      updateRadioStatusDisplay();
+      if (wasActive && radioRuntime.queue.length) startOrResumeRadioMode();
+    };
+    ["radioCourseSelect", "radioDaySelect", "radioStyleSelect", "radioGapSelect", "radioOrderSelect"].forEach((id) => {
+      document.getElementById(id).addEventListener("change", onRadioFilterChange);
+    });
+
+    document.getElementById("btnRadioPlayPause").addEventListener("click", startOrResumeRadioMode);
+    document.getElementById("btnRadioPrev").addEventListener("click", () => stepRadioWord(-1));
+    document.getElementById("btnRadioNext").addEventListener("click", () => stepRadioWord(1));
+    document.getElementById("btnRadioToggleSetup").addEventListener("click", () => {
+      radioRuntime.setupCollapsed = !radioRuntime.setupCollapsed;
+      syncRadioControls();
+    });
+    document.getElementById("btnRadioSpeedQuick").addEventListener("click", () => {
+      const rates = [0.75, 0.9, 1, 1.15];
+      const next = rates[(rates.indexOf(Number(state.settings.rate)) + 1) % rates.length];
+      state.settings.rate = next;
+      saveState();
+      applySettings();
+      syncRadioControls();
+      showToast(`음성 속도: ${next}x`);
+    });
+    document.getElementById("btnRadioWeak").addEventListener("click", () => {
+      const w = radioRuntime.queue[radioRuntime.idx];
+      if (!w) return;
+      updateWordProg(w.id, (prev) => {
+        const nextWeak = !prev.weak;
+        return {
+          ...prev,
+          weak: nextWeak,
+          mastered: nextWeak ? false : prev.mastered,
+          checks: nextWeak ? prev.checks + 1 : prev.checks,
+          lastCheck: nextWeak ? todayStr() : prev.lastCheck,
+        };
+      });
+      renderRadioWordCard(null);
+      refreshActiveViewPreservingScroll();
+    });
+    document.getElementById("btnRadioMaster").addEventListener("click", () => {
+      const w = radioRuntime.queue[radioRuntime.idx];
+      if (!w) return;
+      updateWordProg(w.id, (prev) => ({
+        ...prev,
+        mastered: !prev.mastered,
+        weak: !prev.mastered ? false : prev.weak,
+      }));
+      renderRadioWordCard(null);
+      refreshActiveViewPreservingScroll();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && radioRuntime.active) {
+        requestRadioWakeLock();
+      }
+    });
 
     // Home global search
     const searchInput = document.getElementById("globalSearchInput");
@@ -1185,7 +1669,7 @@
     });
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
       bd.addEventListener("click", (e) => {
-        if (e.target === bd) bd.classList.add("hidden");
+        if (e.target === bd) closeModal(bd.id);
       });
     });
 
